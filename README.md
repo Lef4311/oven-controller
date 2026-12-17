@@ -97,7 +97,7 @@ Start  -> wait until the oven is idle again -> next segment
 
 Verified 2026-12-17 with a 2-segment test curve (00:01/00:01/50 C,
 00:01/00:01/60 C): both segments entered, started and ended correctly. Abort
-during a real run is not tested yet. Note: the oven extends the ramp until
+during a running segment also verified: Stop is pressed and the oven goes idle. Note: the oven extends the ramp until
 the temperature is reached (first test: ramp LED 157 s for a 1 min ramp).
 
 ## Serial protocol
