@@ -1,5 +1,5 @@
 /*
- * oven-key-v3.6 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
+ * oven-key-v3.7 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
  *
  * Measured scan (scan-capture, 2026-12-17): 12.5 us slots, rows back to
  * back with no gap, active LOW:
@@ -54,6 +54,9 @@
  *     LED lines (always): "LED <1/1> <2/2> <2/3> <2/1> <b3b4>" on every change of
  *               the four mode LEDs (0x38 frame 70 00 26 b3 b4; blink ~1 Hz).
  *               "?" also re-sends the current LED line.
+ *     ST lines (always, v3.7): "ST <s1> <s2> <d0..d4>" on every change of the
+ *               0x3A display frame: s1/s2 = status bits (idle 00/0A, running
+ *               s2 = 02), d0..d4 = display segment bytes.
  *     "I1" / "I0" raw transaction lines for 0x38-0x3B on / off (default off),
  *     "IA" raw lines for all addresses: "I 70a 00a 26a P" (wire bytes,
  *               a/n = ACK/NACK, P = STOP, - = repeated START).
@@ -427,6 +430,38 @@ static inline __attribute__((always_inline)) uint8_t waitC(uint8_t prev) {
 }
 
 // output state machine: one character per call when the UART is free
+
+// ---- oven status from the 0x3A display frame (v3.7) ------------------------
+// Frame "74 90 00 <s1> <d0> <d1> <d2> <d3> <d4> <s2>" (wire bytes). Found
+// 2026-12-17 with a test segment: idle s1=00 s2=0A; running s1=02/22/20,
+// s2=02; back to idle when the segment ends. d0-d4 = display segments
+// (digits, not decoded yet). Reported on every change (3 identical frames)
+// as  "ST <s1> <s2> <d0d1d2d3d4>".  "?" re-sends it.
+static uint8_t stB[7] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};   // s1 s2 d0..d4
+static uint8_t stC[7], stN, stPend;
+static void stDecode(const uint8_t *b, uint8_t n) {
+  if (n < 10 || b[0] != 0x74 || b[1] != 0x90 || b[2] != 0x00) return;
+  uint8_t v[7] = { b[3], b[9], b[4], b[5], b[6], b[7], b[8] };
+  uint8_t same = 1;
+  for (uint8_t i = 0; i < 7; i++) if (v[i] != stC[i]) { same = 0; stC[i] = v[i]; }
+  if (same) { if (stN < 255) stN++; } else stN = 1;
+  if (stN == 3) {
+    uint8_t diff = 0;
+    for (uint8_t i = 0; i < 7; i++) if (stB[i] != v[i]) { diff = 1; stB[i] = v[i]; }
+    if (diff) stPend = 1;
+  }
+}
+static char stChar(uint8_t i) {           // "ST ss ss dddddddddd\r\n", i = 0..20
+  if (i == 0) return 'S';
+  if (i == 1) return 'T';
+  if (i == 2 || i == 5 || i == 8) return ' ';
+  if (i == 19) return '\r';
+  if (i == 20) return '\n';
+  uint8_t k = i < 5 ? 0 : i < 8 ? 1 : (uint8_t)(2 + ((i - 9) >> 1));
+  uint8_t hi = i < 5 ? (i == 3) : i < 8 ? (i == 6) : !((i - 9) & 1);
+  return HEXD[hi ? stB[k] >> 4 : stB[k] & 15];
+}
+
 static uint8_t oSt, oI, oS;
 // one step per call, only at safe moments (SCL just fell, or bus idle):
 // decode the oldest queued transaction, then print it (raw mode) and/or
@@ -436,10 +471,12 @@ static void outChar(void) {
     if (txR != txW) {
       Txn *o = &txq[txR];
       if (!o->d) { o->d = 1; ledDecode(o->b, o->n); return; }
+      if (o->d == 1) { o->d = 2; stDecode(o->b, o->n); return; }
       if (!rawOn) { txR = (uint8_t)((txR + 1) & (TXN_N - 1)); return; }
     }
     if (!(UCSR0A & _BV(UDRE0))) return;
     if (ledPend) { ledPend = 0; UDR0 = 'L'; oSt = 20; oI = 1; return; }
+    if (stPend) { stPend = 0; UDR0 = 'S'; oSt = 21; oI = 1; return; }
     if (txR == txW) return;
     UDR0 = 'I'; oSt = 1; oI = 0; oS = 0; return;
   }
@@ -447,6 +484,11 @@ static void outChar(void) {
   if (oSt == 20) {                          // LED line
     UDR0 = ledChar(oI);
     if (++oI == 18) oSt = 0;
+    return;
+  }
+  if (oSt == 21) {                          // ST line
+    UDR0 = stChar(oI);
+    if (++oI == 21) oSt = 0;
     return;
   }
   Txn *o = &txq[txR];
@@ -535,7 +577,7 @@ static void status(void) {
 
 static void handle(void) {
   line[ln] = 0;
-  if (line[0] == '?') { status(); ledPend = 1;
+  if (line[0] == '?') { status(); ledPend = 1; if (stB[0] != 0xFF) stPend = 1;
     txs("I raw "); txu(rawOn); txs(" all "); txu(sniffAll);
     txs(" txn "); txu(sTxn); txs(" drop "); txu(sDrop); nl(); return; }
   if (line[0] == 'I' || line[0] == 'i') {        // I0 / I1 sniffer off/on, IA all addresses
@@ -593,7 +635,7 @@ int main(void) {
   TCCR1B = _BV(CS10);
   ADCSRA = 0;
   sei();
-  txs("BOOT oven-key v3.6"); nl();
+  txs("BOOT oven-key v3.7"); nl();
   wdt_enable(WDTO_1S);
 
   for (;;) {

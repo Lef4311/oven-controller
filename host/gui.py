@@ -11,6 +11,9 @@ file) and:
     GET  /state         the same JSON once
     GET  /keys          key names (keys.json next to this file, if present)
     POST /press         {"row":2,"col":2}  -> one ~150 ms tap
+    GET  /program       saved firing curve (program.json next to this file)
+    POST /program       save [{"ramp":"01:30","hold":"00:20","temp":600}, ...]
+    POST /program/start run the saved curve;  POST /program/stop  abort (Stop)
 
 Only binds to 127.0.0.1 by default: the page presses real keys on the oven.
 """
@@ -22,9 +25,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from firing import FiringError, FiringRun, Segment
 from oven import LED_KEYS, Oven, OvenError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PROGRAM = os.path.join(HERE, "program.json")
 
 
 class Hub:
@@ -38,6 +43,7 @@ class Hub:
         self.lock = threading.Lock()
         self.press_lock = threading.Lock()
         self.log = []                     # recent events for new clients
+        self.run = None                   # FiringRun
         threading.Thread(target=self._keep_connected, daemon=True).start()
         threading.Thread(target=self._tick, daemon=True).start()
 
@@ -48,6 +54,7 @@ class Hub:
                 try:
                     o = Oven(self.port)
                     o.on_led = lambda _o: self.broadcast()
+                    o.on_status = lambda _o: self.broadcast()
                     o.status()            # firmware re-sends the LED line
                     self.oven, self.error = o, None
                     self.note(f"verbunden mit {o.port}")
@@ -79,8 +86,46 @@ class Hub:
             "selected": o.selected if o else None,
             "raw": o.led_raw if o else None,
             "boots": o.boots if o else 0,
+            "running": o.running if o else None,
+            "phase": o.phase if o else None,
+            "display": o.st[2] if o and o.st else None,
+            "program": self.run_state(),
             "log": self.log[-30:],
         }
+
+    def run_state(self):
+        r = self.run
+        if r is None:
+            return None
+        now = time.time()
+        return {
+            "state": r.state, "active": r.active, "seg": r.seg, "total": len(r.segments),
+            "phase": r.phase, "message": r.message,
+            "elapsed": int(now - r.started_at) if r.started_at else 0,
+            "seg_elapsed": int(now - r.seg_started_at) if r.seg_started_at and r.state == "running" else 0,
+            "segments": [x.to_dict() for x in r.segments],
+        }
+
+    def start_program(self):
+        if self.oven is None:
+            raise OvenError("nicht verbunden")
+        if self.run and self.run.active:
+            raise OvenError("Brennkurve läuft bereits")
+        segs = [Segment(d["ramp"], d["hold"], d["temp"]) for d in load_program()]
+        if not segs:
+            raise OvenError("keine Segmente gespeichert")
+        def changed(r):
+            if r.history and (not self.log or self.log[-1]["text"] != r.history[-1][1]):
+                self.note(r.history[-1][1])
+            self.broadcast()
+        self.run = FiringRun(self.oven, segs, on_change=changed)
+        self.run.start()
+        self.note(f"Brennkurve gestartet ({len(segs)} Segmente)")
+
+    def stop_program(self):
+        if self.run and self.run.active:
+            self.run.stop()
+            self.note("Abbruch angefordert")
 
     def note(self, text):
         self.log.append({"t": time.strftime("%H:%M:%S"), "text": text})
@@ -99,10 +144,26 @@ class Hub:
         o = self.oven
         if o is None:
             raise OvenError("nicht verbunden")
+        if self.run and self.run.active:
+            raise OvenError("Brennkurve läuft, Tasten sind gesperrt")
         with self.press_lock:             # one tap at a time
             o.press(row, col)
         self.note(f"Taste {row}/{col} gedrückt")
         self.broadcast()
+
+
+def load_program():
+    if not os.path.exists(PROGRAM):
+        return []
+    with open(PROGRAM, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_program(data):
+    segs = [Segment(d["ramp"], d["hold"], d["temp"]).to_dict() for d in data]   # validates
+    with open(PROGRAM, "w", encoding="utf-8") as f:
+        json.dump(segs, f, indent=2)
+    return segs
 
 
 def make_handler(hub):
@@ -125,6 +186,8 @@ def make_handler(hub):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             if self.path == "/state":
                 return self._send(200, json.dumps(hub.state()))
+            if self.path == "/program":
+                return self._send(200, json.dumps(load_program()))
             if self.path == "/keys":
                 p = os.path.join(HERE, "keys.json")
                 body = open(p, encoding="utf-8").read() if os.path.exists(p) else "{}"
@@ -155,15 +218,25 @@ def make_handler(hub):
             self._send(404, '{"error":"not found"}')
 
         def do_POST(self):
-            if self.path != "/press":
-                return self._send(404, '{"error":"not found"}')
             try:
                 n = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(n) or b"{}")
-                row, col = int(req["row"]), int(req["col"])
-                hub.press(row, col)
-                self._send(200, json.dumps({"ok": True}))
-            except (OvenError, ValueError, KeyError, TypeError) as e:
+                if self.path == "/press":
+                    hub.press(int(req["row"]), int(req["col"]))
+                    return self._send(200, json.dumps({"ok": True}))
+                if self.path == "/program":
+                    segs = save_program(req)
+                    hub.note(f"Brennkurve gespeichert ({len(segs)} Segmente)")
+                    hub.broadcast()
+                    return self._send(200, json.dumps({"ok": True, "program": segs}))
+                if self.path == "/program/start":
+                    hub.start_program()
+                    return self._send(200, json.dumps({"ok": True}))
+                if self.path == "/program/stop":
+                    hub.stop_program()
+                    return self._send(200, json.dumps({"ok": True}))
+                return self._send(404, '{"error":"not found"}')
+            except (OvenError, FiringError, ValueError, KeyError, TypeError) as e:
                 hub.note(f"Fehler: {e}")
                 self._send(400, json.dumps({"ok": False, "error": str(e)}))
 
@@ -185,6 +258,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if hub.run and hub.run.active:
+            hub.run.stop()
+            time.sleep(2.5)                 # let it press Stop
         if hub.oven:
             hub.oven.close()
 

@@ -4,7 +4,7 @@ Arduino Uno (ATmega328P @ 16 MHz) between the oven's main board and its
 keypad: it **simulates key presses** on the scanning keypad matrix and
 **reads the four mode LEDs** from the oven's I2C bus.
 
-Current firmware: **`oven-key-v3/`** (v3.6). Everything else in the repo is
+Current firmware: **`oven-key-v3/`** (v3.7). Everything else in the repo is
 earlier work and diagnostic tools (see the end of this file).
 
 ## Wiring
@@ -28,7 +28,7 @@ arduino-cli upload  -b arduino:avr:uno -p COM4 --verbose oven-key-v3
 
 (`-p /dev/ttyACM0` on Linux.) Keep `--verbose`: a quiet upload can exit 0
 without writing. Opening the serial port resets the Uno; wait for the
-`BOOT oven-key v3.6` line.
+`BOOT oven-key v3.7` line.
 
 ## Host module (`host/oven.py`)
 
@@ -73,6 +73,33 @@ Key names are optional: put `host/keys.json` next to it, e.g.
 Endpoints: `GET /events` (Server-Sent Events, JSON state), `GET /state`,
 `GET /keys`, `POST /press` with `{"row": 2, "col": 3}`.
 
+## Firing curve (Brennkurve)
+
+Each segment is entered on the keypad exactly as by hand, started, and
+watched until the oven reports its end; then the next segment follows:
+
+```
+Time 1 -> HHMM -> Enter     ramp time
+Time 2 -> HHMM -> Enter     hold time
+t1     -> temp -> Enter     target temperature (deg C)
+Start  -> wait until the oven is idle again -> next segment
+```
+
+- In the GUI: section "Brennkurve" (segments table, Speichern, Brennkurve
+  starten, Abbrechen = presses Stop). The curve is saved to
+  `host/program.json`. Keypad buttons are locked while a curve runs.
+- From the command line: `python host/firing.py curve.json`
+  (`--dry` prints the key sequence only); Ctrl-C aborts and presses Stop.
+- Times accept `01:30`, `0130` or plain minutes (`90`).
+- End detection uses the `ST` lines: running = status2 `02`, idle = `0A`
+  (`00` is the blank frame after Enter). The Time 1 / Time 2 LEDs show
+  ramp / hold.
+
+Verified 2026-12-17 with a 2-segment test curve (00:01/00:01/50 C,
+00:01/00:01/60 C): both segments entered, started and ended correctly. Abort
+during a real run is not tested yet. Note: the oven extends the ramp until
+the temperature is reached (first test: ramp LED 157 s for a 1 min ramp).
+
 ## Serial protocol
 
 **1,000,000 baud** 8N1 (since v3.3; earlier firmware used 115200).
@@ -83,7 +110,7 @@ One command per line (`\n` or `\r`).
 | `R C` | `A R C FOLLOW` | press key row R (1-5) / column C (1-4) |
 | `0 0` | `A 0 0` | release |
 | - | `A 0 0 TIMEOUT` | auto-release 3 s after the last `R C` |
-| `?` | `S ...`, `I ...`, `LED ...` | status; also re-sends the LED line |
+| `?` | `S ...`, `I ...`, `LED ...`, `ST ...` | status; also re-sends the LED and ST lines |
 | `I1` / `I0` | `A I1` / `A I0` | raw I2C lines for 0x38-0x3B on / off (default off) |
 | `IA` | `A Ia` | raw I2C lines for all addresses |
 | `C R C` | edge list, `CE ...` | diagnostic: hold R/C as a mirror ~2.5 s and record row edges |
@@ -119,6 +146,18 @@ selects them, plus the raw bytes in hex. Only one LED is lit at a time and it
 blinks (0.4 s on / 0.4 s off), so a line arrives about every 0.4 s while one is
 selected. The selection clears by itself after a while. The sniffer pauses
 while a key is held, so the first LED line follows a tap by ~0.3 s.
+
+### ST lines (oven status)
+
+```
+ST <s1> <s2> <d0d1d2d3d4>
+ST 22 02 0000F5EE01
+```
+
+On every change of the 0x3A display frame `90 00 <s1> <d0..d4> <s2>`:
+`s2` = `0A` idle, `02` a segment is running, `00` blank (after Enter);
+`s1` = status symbols (`02`/`22`/`20` while running); `d0..d4` = the
+display's segment bytes (digits, not decoded yet).
 
 ### Raw I2C lines (`I1` / `IA`)
 
@@ -158,7 +197,11 @@ the >= 7.5 us SCL-low phase. Traffic at idle:
 | 7-bit | frame | meaning |
 |-------|-------|---------|
 | 0x38 | `00 26 <b3> <b4>` | LED driver. 1/1 = b4.0, 2/2 = b4.1, 2/3 = b3.1, 2/1 = b3.0 |
-| 0x3A | `90 00 00 00 00 F5 EE 01 0A` | changes with each key press (probably the display), not decoded yet |
+| 0x3A | `90 00 <s1> <d0..d4> <s2>` | display + status (see ST lines) |
+| 0x56 | write `08`, read 2 bytes | idle poll; while running more registers (e.g. `32 00` = 50, the target temperature) |
+| 0x50 | EEPROM-like reads | only while running |
+
+Captures of a segment entry and a test run: `captures/2026-12-17/`.
 
 ## Other sketches and tools
 

@@ -61,6 +61,34 @@
   ol.log { list-style: none; margin: 0; padding: 0; font: 13px/1.6 ui-monospace, Consolas, monospace;
            max-height: 180px; overflow: auto; color: var(--muted); }
   ol.log b { color: var(--ink); font-weight: 500; }
+
+  /* firing curve */
+  table.curve { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  table.curve th { font-size: 12px; font-weight: 500; color: var(--muted); text-align: left; padding: 0 6px 6px; }
+  table.curve td { padding: 4px 6px; border-top: 1px solid var(--line); }
+  table.curve tr.cur td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  table.curve tr.done td { color: var(--muted); }
+  table.curve input { width: 100%; font: inherit; padding: 7px 8px; border: 1px solid var(--line);
+                      border-radius: 7px; background: var(--bg); color: var(--ink); }
+  table.curve input:disabled { opacity: .6; }
+  .num { width: 28px; color: var(--muted); }
+  .rowx { width: 36px; text-align: right; }
+  button.small, button.main { font: inherit; border-radius: 8px; cursor: pointer; border: 1px solid var(--line);
+                  background: var(--bg); color: var(--ink); padding: 7px 12px; }
+  button.small { padding: 4px 9px; }
+  button.main { font-weight: 600; padding: 9px 16px; }
+  button.go { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.stop { background: var(--bad); border-color: var(--bad); color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .bar .spacer { flex: 1; }
+  .runbox { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: var(--bg);
+            font-size: 14px; display: none; }
+  .runbox.show { display: block; }
+  .runbox .big { font-size: 17px; font-weight: 600; }
+  .runbox .meta { color: var(--muted); margin-top: 2px; }
+  .ovenstate { font-size: 13px; color: var(--muted); margin-top: 10px; }
+  .ovenstate b { color: var(--ink); }
 </style>
 </head>
 <body>
@@ -74,6 +102,23 @@
     <h2>Modus-LEDs</h2>
     <div class="leds" id="leds"></div>
     <div class="summary" id="summary">Keine Auswahl</div>
+  </section>
+
+  <section>
+    <h2>Brennkurve</h2>
+    <table class="curve">
+      <thead><tr><th class="num">#</th><th>Rampe (HH:MM)</th><th>Halten (HH:MM)</th><th>Temperatur (°C)</th><th class="rowx"></th></tr></thead>
+      <tbody id="curve"></tbody>
+    </table>
+    <div class="bar">
+      <button class="small" id="add">+ Segment</button>
+      <button class="small" id="save">Speichern</button>
+      <span class="spacer"></span>
+      <button class="main go" id="run">Brennkurve starten</button>
+      <button class="main stop" id="abort" disabled>Abbrechen</button>
+    </div>
+    <div class="runbox" id="runbox"><div class="big" id="runbig"></div><div class="meta" id="runmeta"></div></div>
+    <div class="ovenstate" id="ovenstate"></div>
   </section>
 
   <section>
@@ -130,7 +175,7 @@ function buildPad() {
 }
 
 function setEnabled() {
-  document.querySelectorAll("button.key").forEach(b => b.disabled = busy || !connected);
+  document.querySelectorAll("button.key").forEach(b => b.disabled = busy || !connected || runActive);
 }
 
 async function press(row, col, btn) {
@@ -168,7 +213,95 @@ function render(s) {
     log.appendChild(li);
   }
   setEnabled();
+  renderRun(s);
 }
+
+
+// ---------------- firing curve ----------------
+let curve = [], runActive = false, curveDirty = false;
+const fmt = s => `${Math.floor(s/3600)}:${String(Math.floor(s/60)%60).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
+
+function renderCurve(prog) {
+  const tb = document.getElementById("curve");
+  if (document.activeElement && tb.contains(document.activeElement)) return;  // don't disturb typing
+  tb.innerHTML = "";
+  curve.forEach((seg, i) => {
+    const tr = document.createElement("tr");
+    if (prog && prog.active) tr.className = i === prog.seg ? "cur" : i < prog.seg ? "done" : "";
+    tr.innerHTML = `<td class="num">${i+1}</td>
+      <td><input data-k="ramp" placeholder="01:30"></td>
+      <td><input data-k="hold" placeholder="00:20"></td>
+      <td><input data-k="temp" inputmode="numeric" placeholder="600"></td>
+      <td class="rowx"><button class="small" title="Segment entfernen">×</button></td>`;
+    tr.querySelectorAll("input").forEach(inp => {
+      inp.value = seg[inp.dataset.k] ?? "";
+      inp.disabled = runActive;
+      inp.addEventListener("input", () => { seg[inp.dataset.k] = inp.value; curveDirty = true; });
+    });
+    const x = tr.querySelector("button");
+    x.disabled = runActive;
+    x.addEventListener("click", () => { curve.splice(i, 1); curveDirty = true; renderCurve(); });
+    tb.appendChild(tr);
+  });
+}
+
+async function saveCurve() {
+  const body = curve.map(s => ({ ramp: s.ramp, hold: s.hold, temp: Number(s.temp) }));
+  const r = await fetch("/program", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!j.ok) { alert("Nicht gespeichert: " + j.error); return false; }
+  curve = j.program; curveDirty = false; renderCurve();
+  return true;
+}
+
+document.getElementById("add").addEventListener("click", () => {
+  const last = curve[curve.length - 1];
+  curve.push(last ? { ...last } : { ramp: "01:00", hold: "00:10", temp: 100 });
+  curveDirty = true; renderCurve();
+});
+document.getElementById("save").addEventListener("click", saveCurve);
+document.getElementById("run").addEventListener("click", async () => {
+  if (!curve.length) { alert("Keine Segmente."); return; }
+  if (!(await saveCurve())) return;
+  const list = curve.map((s, i) => `${i+1}: Rampe ${s.ramp}, Halten ${s.hold}, ${s.temp} °C`).join("\n");
+  if (!confirm(`Brennkurve starten? Der Ofen heizt dann!\n\n${list}`)) return;
+  const r = await fetch("/program/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  const j = await r.json();
+  if (!j.ok) alert("Fehler: " + j.error);
+});
+document.getElementById("abort").addEventListener("click", async () => {
+  if (!confirm("Brennkurve abbrechen? Am Ofen wird Stop gedrückt.")) return;
+  await fetch("/program/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+});
+
+const STATE_TXT = { entering: "Werte werden eingegeben", starting: "Start", running: "läuft",
+                    done: "fertig", stopped: "abgebrochen", error: "Fehler", idle: "bereit" };
+const PHASE_TXT = { ramp: "Rampe", hold: "Haltezeit", run: "läuft" };
+
+function renderRun(s) {
+  const p = s.program;
+  const was = runActive;
+  runActive = !!(p && p.active);
+  document.getElementById("run").disabled = runActive || !s.connected;
+  document.getElementById("abort").disabled = !runActive;
+  document.getElementById("add").disabled = runActive;
+  document.getElementById("save").disabled = runActive;
+  const box = document.getElementById("runbox");
+  box.classList.toggle("show", !!p);
+  if (p) {
+    const segTxt = p.seg >= 0 ? `Segment ${p.seg + 1} von ${p.total}` : "";
+    const ph = p.state === "running" && p.phase ? ` · ${PHASE_TXT[p.phase] || p.phase}` : "";
+    document.getElementById("runbig").textContent = `${segTxt} · ${STATE_TXT[p.state] || p.state}${ph}`;
+    document.getElementById("runmeta").textContent =
+      `${p.message}  ·  gesamt ${fmt(p.elapsed)}` + (p.seg_elapsed ? `  ·  Segment ${fmt(p.seg_elapsed)}` : "");
+  }
+  const os = document.getElementById("ovenstate");
+  os.innerHTML = s.running === null || s.running === undefined ? "Ofenstatus: unbekannt"
+    : `Ofenstatus: <b>${s.running ? "läuft" + (s.phase && s.phase !== "run" ? " · " + (PHASE_TXT[s.phase]) : "") : "bereit"}</b>`;
+  if (was !== runActive || (p && p.active)) renderCurve(p);
+}
+
+fetch("/program").then(r => r.json()).catch(() => []).then(p => { curve = p; renderCurve(); });
 
 function connect() {
   const es = new EventSource("/events");

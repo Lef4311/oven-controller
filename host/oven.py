@@ -38,6 +38,14 @@ LED_KEYS = ("1/1", "2/2", "2/3", "2/1")   # order of the fields in a LED line
 SELECT_HOLD = 1.0                         # s; > blink off-time (0.4 s)
 TAP_S = 0.15                              # s; a real tap, holds of 1-2.5 s caused errors
 
+# key map (host/keys.json, verified on the oven 2026-12-17)
+KEY = {
+    "t1": (1, 1), "time_start": (2, 1), "time1": (2, 2), "time2": (2, 3),
+    "start": (2, 4), "stop": (3, 4), "enter": (5, 4),
+    "0": (4, 4), "1": (3, 3), "2": (4, 3), "3": (5, 3), "4": (3, 2),
+    "5": (4, 2), "6": (5, 2), "7": (3, 1), "8": (4, 1), "9": (5, 1),
+}
+
 
 class OvenError(Exception):
     pass
@@ -63,6 +71,9 @@ class Oven:
         self.led_raw = None               # "b3b4" hex of the last LED line
         self.led_time = None              # time.monotonic() of the last LED line
         self._lit_at = dict.fromkeys(LED_KEYS, 0.0)
+        self.on_status = None             # optional callable(Oven) on ST change
+        self.st = None                    # (s1, s2, display hex) of the last ST line
+        self.st_time = None
         self.boots = 0
         self._lines = []                  # non-LED reply lines for _wait()
         self._cv = threading.Condition()
@@ -95,6 +106,21 @@ class Oven:
             self.log(line)
         if line.startswith("LED "):
             self._led(line)
+            return
+        if line.startswith("ST "):
+            f = line.split()
+            if len(f) >= 4:
+                try:
+                    self.st = (int(f[1], 16), int(f[2], 16), f[3])
+                    self.st_time = time.monotonic()
+                except ValueError:
+                    return
+                cb = self.on_status
+                if cb:
+                    try:
+                        cb(self)
+                    except Exception as e:
+                        print(f"on_status callback failed: {e!r}", file=sys.stderr)
             return
         if line.startswith("BOOT"):
             self.boots += 1
@@ -164,6 +190,31 @@ class Oven:
                 if best is None or self._lit_at[k] > self._lit_at[best]:
                     best = k
         return best
+
+    @property
+    def running(self):
+        """True while the oven runs a segment (0x3A status s2 = 0x02; idle 0x0A).
+        None if no ST line was received yet."""
+        if self.st is None:
+            return None
+        # idle s2 = 0x0A, running 0x02; 0x00 = the blank frame after Enter
+        return (self.st[1] & 0x0A) == 0x02
+
+    @property
+    def phase(self):
+        """'ramp' (Time 1 LED steady), 'hold' (Time 2 LED), 'run', 'idle' or None."""
+        r = self.running
+        if r is None:
+            return None
+        if not r:
+            return "idle"
+        sel = self.selected                # LED is steady while running
+        return {"2/2": "ramp", "2/3": "hold"}.get(sel, "run")
+
+    def key(self, name, tap=TAP_S):
+        """Tap a key by name (see KEY): 'time1', 'enter', '7', ..."""
+        r, c = KEY[name]
+        self.press(r, c, tap)
 
     def press(self, row, col, tap=TAP_S):
         """One clean tap of row (1-5) / column (1-4)."""
