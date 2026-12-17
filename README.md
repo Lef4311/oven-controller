@@ -4,7 +4,7 @@ Arduino Uno (ATmega328P @ 16 MHz) between the oven's main board and its
 keypad: it **simulates key presses** on the scanning keypad matrix and
 **reads the four mode LEDs** from the oven's I2C bus.
 
-Current firmware: **`oven-key-v3/`** (v3.4). Everything else in the repo is
+Current firmware: **`oven-key-v3/`** (v3.6). Everything else in the repo is
 earlier work and diagnostic tools (see the end of this file).
 
 ## Wiring
@@ -28,7 +28,7 @@ arduino-cli upload  -b arduino:avr:uno -p COM4 --verbose oven-key-v3
 
 (`-p /dev/ttyACM0` on Linux.) Keep `--verbose`: a quiet upload can exit 0
 without writing. Opening the serial port resets the Uno; wait for the
-`BOOT oven-key v3.4` line.
+`BOOT oven-key v3.6` line.
 
 ## Host module (`host/oven.py`)
 
@@ -95,7 +95,17 @@ One command per line (`\n` or `\r`).
 what a real finger does and it registers cleanly. Holding a key for 1-2.5 s
 made the oven pause its scan or show an error.
 
-Verified keys so far: 1/1, 2/2, 2/3, 2/1.
+Key map (`host/keys.json`, verified on the oven 2026-12-17 except where noted):
+
+| row \ col | 1 (D8) | 2 (D9) | 3 (D10) | 4 (D11) |
+|---|---|---|---|---|
+| 1 (D2) | t1 | ? | ? | ? |
+| 2 (D3) | Time Start | Time 1 | Time 2 | Start (not tested) |
+| 3 (D4) | 7 | 4 | 1 | Stop |
+| 4 (D5) | 8 | 5 | 2 | 0 |
+| 5 (D6) | 9 | 6 | 3 | Enter (not tested) |
+
+Digits are entered after t1 (t1, 1, 3, 4, 6 shows "1346"). 1/2-1/4 are unknown.
 
 ### LED lines
 

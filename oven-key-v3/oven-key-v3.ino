@@ -1,5 +1,5 @@
 /*
- * oven-key-v3.4 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
+ * oven-key-v3.6 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
  *
  * Measured scan (scan-capture, 2026-12-17): 12.5 us slots, rows back to
  * back with no gap, active LOW:
@@ -265,9 +265,19 @@ static void followOnce(void) {
   if (!waitLowG(rm, onV)) { nTo++; return; }        // pull on detection
   cli();
   uint16_t tOn = TCNT1;
-  armB(tOn + 60000);                                // 3.75 ms cap
-  if (!waitHighB(rm, offV)) DDRB = offV;            // release on detection
+  // v3.6: interrupts off for at most 40 us (covers every 12.5 us slot, so
+  // the release is exact). Was 3.75 ms: on row 3 (D4, LOW up to 25 ms
+  // between bursts) that overran the 2-byte UART FIFO at 1 Mbaud and the
+  // host's "0 0" got lost.
+  armB(tOn + 640);
+  uint8_t up = waitHighB(rm, offV);                 // release on detection
   sei();
+  if (!up) {
+    // long LOW: keep mirroring with interrupts on (the next row after D4
+    // comes 25 us later, so an ISR delaying the release is harmless)
+    armTimeout();
+    if (!waitHighG(rm, offV)) { DDRB = offV; nTo++; }   // ~100 ms cap
+  }
   nFire++;
 }
 
@@ -459,6 +469,9 @@ static void sniff(void) {
   TIMSK1 &= (uint8_t)~_BV(TOIE1);         // no Timer1 ISR while sniffing
   TIFR1 = _BV(TOV1);
   GPIOR0 &= (uint8_t)~2;
+  // v3.5: a byte that arrived just before the flag was cleared would sit
+  // unseen in rxb until the NEXT byte (lost "A R C" replies) - check it
+  if (rxr != rxw) { TIMSK1 |= _BV(TOIE1); return; }
   uint8_t prev = PINC & 3, bitc = 0, cur = 0, ack = 0, active = 0, keep = 0;
   Txn *t = &txq[txW]; t->n = 0;
   for (;;) {
@@ -580,7 +593,7 @@ int main(void) {
   TCCR1B = _BV(CS10);
   ADCSRA = 0;
   sei();
-  txs("BOOT oven-key v3.4"); nl();
+  txs("BOOT oven-key v3.6"); nl();
   wdt_enable(WDTO_1S);
 
   for (;;) {
