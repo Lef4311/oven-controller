@@ -80,7 +80,7 @@ class Oven:
         self._cmd_lock = threading.Lock()
         self._stop = False
         # opening the port resets the Uno (DTR); wait for its BOOT line
-        self._ser = serial.Serial(port, BAUD, timeout=0.05)
+        self._ser = serial.Serial(port, BAUD, timeout=0.05, write_timeout=1.0)
         self._rx = threading.Thread(target=self._reader, name="oven-rx", daemon=True)
         self._rx.start()
         if not self._wait(lambda l: l.startswith("BOOT"), boot_timeout, consume=False):
@@ -193,12 +193,13 @@ class Oven:
 
     @property
     def running(self):
-        """True while the oven runs a segment (0x3A status s2 = 0x02; idle 0x0A).
-        None if no ST line was received yet."""
+        """True while the oven runs a segment: bit 0x02 of status s1 in the
+        0x3A frame (running 02/22, idle 00, 20 just before the end, 00 in the
+        blank frame after Enter). s2 is NOT a run flag: it read 0A and 02 at
+        idle. None if no ST line was received yet."""
         if self.st is None:
             return None
-        # idle s2 = 0x0A, running 0x02; 0x00 = the blank frame after Enter
-        return (self.st[1] & 0x0A) == 0x02
+        return (self.st[0] & 0x02) != 0
 
     @property
     def phase(self):

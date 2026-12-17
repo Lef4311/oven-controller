@@ -52,6 +52,7 @@ class Hub:
 
     # connection ---------------------------------------------------------
     def _keep_connected(self):
+        misses = 0
         while True:
             if self.oven is None:
                 try:
@@ -59,18 +60,35 @@ class Hub:
                     o.on_led = lambda _o: self.broadcast()
                     o.on_status = lambda _o: self.broadcast()
                     o.status()            # firmware re-sends the LED line
-                    self.oven, self.error = o, None
+                    self.oven, self.error, misses = o, None, 0
                     self.note(f"verbunden mit {o.port}")
                 except (OvenError, OSError) as e:
                     if str(e) != self.error:
                         self.note(f"keine Verbindung: {e}")
                     self.error = str(e)
                 self.broadcast()
-            elif not self.oven._rx.is_alive():
-                self.note("Verbindung verloren")
-                self.oven = None
+                time.sleep(1.0)
                 continue
-            time.sleep(1.0)
+            # Heartbeat: on Windows an unplugged Arduino raises nothing, the
+            # read just stays empty and the stale handle keeps COM4 busy. So
+            # ask for status every 2 s; two missed replies = reconnect.
+            time.sleep(2.0)
+            o = self.oven
+            if o is None:
+                continue
+            try:
+                ok = bool(o.status()) and o._rx.is_alive()
+            except Exception:             # noqa: BLE001 - write errors etc.
+                ok = False
+            misses = 0 if ok else misses + 1
+            if misses >= 2:
+                self.note("Verbindung verloren, verbinde neu …")
+                self.oven, self.error = None, "Verbindung verloren"
+                try:
+                    o.close()
+                except Exception:         # noqa: BLE001
+                    pass
+                self.broadcast()
 
     def _tick(self):
         # 'selected' expires without a new LED line, so push state regularly

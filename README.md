@@ -4,7 +4,7 @@ Arduino Uno (ATmega328P @ 16 MHz) between the oven's main board and its
 keypad: it **simulates key presses** on the scanning keypad matrix and
 **reads the four mode LEDs** from the oven's I2C bus.
 
-Current firmware: **`oven-key-v3/`** (v3.7). Everything else in the repo is
+Current firmware: **`oven-key-v3/`** (v3.8). Everything else in the repo is
 earlier work and diagnostic tools (see the end of this file).
 
 ## Wiring
@@ -28,7 +28,7 @@ arduino-cli upload  -b arduino:avr:uno -p COM4 --verbose oven-key-v3
 
 (`-p /dev/ttyACM0` on Linux.) Keep `--verbose`: a quiet upload can exit 0
 without writing. Opening the serial port resets the Uno; wait for the
-`BOOT oven-key v3.7` line.
+`BOOT oven-key v3.8` line.
 
 ## Host module (`host/oven.py`)
 
@@ -96,9 +96,10 @@ Start  -> wait until the oven is idle again -> next segment
 - From the command line: `python host/firing.py curve.json`
   (`--dry` prints the key sequence only); Ctrl-C aborts and presses Stop.
 - Times accept `01:30`, `0130` or plain minutes (`90`).
-- End detection uses the `ST` lines: running = status2 `02`, idle = `0A`
-  (`00` is the blank frame after Enter). The Time 1 / Time 2 LEDs show
-  ramp / hold.
+- End detection uses the `ST` lines: running = bit `02` of status1 (`02`/`22`
+  while running, `00` idle and in the blank frame after Enter). Status2 is
+  only a display symbol (`0A` and `02` both seen at idle). The Time 1 /
+  Time 2 LEDs show ramp / hold.
 
 Verified 2026-12-17 with a 2-segment test curve (00:01/00:01/50 C,
 00:01/00:01/60 C): both segments entered, started and ended correctly. Abort
@@ -160,9 +161,10 @@ ST 22 02 0000F5EE01
 ```
 
 On every change of the 0x3A display frame `90 00 <s1> <d0..d4> <s2>`:
-`s2` = `0A` idle, `02` a segment is running, `00` blank (after Enter);
-`s1` = status symbols (`02`/`22`/`20` while running); `d0..d4` = the
-display's segment bytes (digits, not decoded yet).
+`s1` bit `02` = a segment is running (`02`/`22` while running, `20` just
+before the end, `00` idle); `s2` = a display symbol (`0A` or `02` at idle,
+`00` in the blank frame after Enter); `d0..d4` = the display's segment
+bytes (digits, not decoded yet).
 
 ### Raw I2C lines (`I1` / `IA`)
 

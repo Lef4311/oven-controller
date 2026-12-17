@@ -1,5 +1,5 @@
 /*
- * oven-key-v3.7 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
+ * oven-key-v3.8 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
  *
  * Measured scan (scan-capture, 2026-12-17): 12.5 us slots, rows back to
  * back with no gap, active LOW:
@@ -55,8 +55,8 @@
  *               the four mode LEDs (0x38 frame 70 00 26 b3 b4; blink ~1 Hz).
  *               "?" also re-sends the current LED line.
  *     ST lines (always, v3.7): "ST <s1> <s2> <d0..d4>" on every change of the
- *               0x3A display frame: s1/s2 = status bits (idle 00/0A, running
- *               s2 = 02), d0..d4 = display segment bytes.
+ *               0x3A display frame: s1 bit 0x02 = a segment is running
+ *               (s2 is a display symbol), d0..d4 = display segment bytes.
  *     "I1" / "I0" raw transaction lines for 0x38-0x3B on / off (default off),
  *     "IA" raw lines for all addresses: "I 70a 00a 26a P" (wire bytes,
  *               a/n = ACK/NACK, P = STOP, - = repeated START).
@@ -433,8 +433,9 @@ static inline __attribute__((always_inline)) uint8_t waitC(uint8_t prev) {
 
 // ---- oven status from the 0x3A display frame (v3.7) ------------------------
 // Frame "74 90 00 <s1> <d0> <d1> <d2> <d3> <d4> <s2>" (wire bytes). Found
-// 2026-12-17 with a test segment: idle s1=00 s2=0A; running s1=02/22/20,
-// s2=02; back to idle when the segment ends. d0-d4 = display segments
+// 2026-12-17 with a test segment: running s1=02/22 (20 just before the end),
+// idle s1=00. s2 is a display symbol, not a run flag (0A and 02 both seen
+// at idle). d0-d4 = display segments
 // (digits, not decoded yet). Reported on every change (3 identical frames)
 // as  "ST <s1> <s2> <d0d1d2d3d4>".  "?" re-sends it.
 static uint8_t stB[7] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};   // s1 s2 d0..d4
@@ -577,7 +578,7 @@ static void status(void) {
 
 static void handle(void) {
   line[ln] = 0;
-  if (line[0] == '?') { status(); ledPend = 1; if (stB[0] != 0xFF) stPend = 1;
+  if (line[0] == '?') { status(); if (ledB3 != 0xFF) ledPend = 1; if (stB[0] != 0xFF) stPend = 1;   // v3.8: no placeholder lines before the first frame
     txs("I raw "); txu(rawOn); txs(" all "); txu(sniffAll);
     txs(" txn "); txu(sTxn); txs(" drop "); txu(sDrop); nl(); return; }
   if (line[0] == 'I' || line[0] == 'i') {        // I0 / I1 sniffer off/on, IA all addresses
@@ -635,7 +636,7 @@ int main(void) {
   TCCR1B = _BV(CS10);
   ADCSRA = 0;
   sei();
-  txs("BOOT oven-key v3.7"); nl();
+  txs("BOOT oven-key v3.8"); nl();
   wdt_enable(WDTO_1S);
 
   for (;;) {

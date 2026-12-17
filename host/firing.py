@@ -9,8 +9,8 @@ and then watched until the oven reports its end:
     Time 2 -> HHMM -> Enter      hold time
     t1     -> temp -> Enter      target temperature (deg C)
     Start
-    wait: running (0x3A status s2 = 0x02, Time 1 LED = ramp, Time 2 LED =
-          hold) until idle again (s2 = 0x0A)  ->  next segment
+    wait: running (0x3A status s1 bit 0x02, Time 1 LED = ramp, Time 2 LED =
+          hold) until idle again (s1 = 0x00)  ->  next segment
 
 Library:
 
