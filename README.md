@@ -30,6 +30,30 @@ arduino-cli upload  -b arduino:avr:uno -p COM4 --verbose oven-key-v3
 without writing. Opening the serial port resets the Uno; wait for the
 `BOOT oven-key v3.4` line.
 
+## Host module (`host/oven.py`)
+
+Python 3 + pyserial (`pip install pyserial`). The port is auto-detected
+(Arduino USB vendor id 2341); pass `--port` / `port=` to override.
+
+```
+python host/oven.py press 2 2      # one clean tap, then prints the LED state
+python host/oven.py watch          # print LED changes until Ctrl-C
+python host/oven.py status
+python host/oven.py shell          # interactive: "2 2", "leds", "watch", "?", "q"
+```
+
+```python
+from oven import Oven
+with Oven() as oven:
+    oven.press(2, 2)            # ~150 ms tap, always released
+    oven.leds                   # {'1/1': False, '2/2': True, ...}  live, blinks
+    oven.selected               # '2/2' while its LED blinks, else None (stable)
+    oven.on_led = lambda o: print(o.leds)   # called from the reader thread
+```
+
+Opening the port resets the Uno (~1.6 s until `BOOT`), so open it once and
+keep the `Oven` object. `close()` always releases the key.
+
 ## Serial protocol
 
 **1,000,000 baud** 8N1 (since v3.3; earlier firmware used 115200).
