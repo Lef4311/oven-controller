@@ -1,0 +1,16 @@
+
+--- BOOT / BLACKBOX REPORT ---
+Previous Boots: 4
+Current  MCUSR=0x0 (NONE / Software-Jump-0x0000)
+Last Saved Uptime: 2052221 ms | ISR Hits: 846024
+  D2: epL=57197 lastL=26 us
+  D3: epL=42632 lastL=26 us
+  D4: epL=22690 lastL=36 us
+  D5: epL=12677 lastL=35 us
+  D6: epL=13619 lastL=26 us
+UP=522ms | Hits=213 | D2:28(26us) | D3:9(26us) | D4:40(26us) | D5:19(35us) | D6:24(27us)
+UP=1026ms | Hits=439 | D2:58(26us) | D3:20(26us) | D4:84(26us) | D5:39(36us) | D6:46(26us)
+UP=1542ms | Hits=674 | D2:88(26us) | D3:32(26us) | D4:128(26us) | D5:61(35us) | D6:69(26us)
+UP=2053ms | Hits=899 | D2:116(26us) | D3:43(26us) | D4:171(26us) | D5:81(35us) | D6:94(36us)
+UP=2579ms | Hits=1132 | D2:150(26us) | D3:54(26us) | D4:215(26us) | D5:103(35us) | D6:115(27us)
+UP=3085ms | Hits=1358 | D2:182(26us) | D3:66(26us) | D4:257(26us) | D5:127(35us) | D6:136(27us)
