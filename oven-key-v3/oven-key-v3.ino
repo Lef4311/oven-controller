@@ -1,5 +1,5 @@
 /*
- * oven-key-v3.2 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
+ * oven-key-v3.4 - keypad key-press simulation, Arduino Uno (ATmega328P @ 16 MHz)
  *
  * Measured scan (scan-capture, 2026-12-17): 12.5 us slots, rows back to
  * back with no gap, active LOW:
@@ -16,7 +16,12 @@
  * the oven's sampling point, a late release ghosts the NEXT row.
  *
  * v3: no ISR in the timing path. While a key is armed:
- *  PREDICT mode (rows 1, 2, 4, 5 by default)
+ *  FOLLOW mode (default for all keys since v3.2): pure mirror. The column
+ *    is pulled within <=6 cycles of the row falling and released within
+ *    <=6 cycles of it rising (interrupts off while held). Verified on the
+ *    oven: ~150 ms taps of 1/1, 2/2, 2/3, 2/1 register cleanly. Holds of
+ *    1-2.5 s made the oven pause its scan / show an error: tap, don't hold.
+ *  PREDICT mode (only with "MP"; experimental, caused repeated presses)
  *    A tight asm loop (<=6 cycles) detects the predecessor edge one slot
  *    earlier (trigger). Interrupts go off; Timer1 compare A/B pull the
  *    column LEAD ticks before the armed row falls and release it TAIL
@@ -27,14 +32,16 @@
  *    latencies cancel out.
  *    If an ISR ran just before the trigger was seen (late detection),
  *    that window is skipped rather than risk a ghost.
- *  FOLLOW mode (row 3 = D4 by default): pure mirror. The column is pulled
- *    within <=6 cycles of the row falling and released within <=6 cycles
- *    of it rising (interrupts off while held).
+ *
+ * I2C sniffer (v3.3/v3.4): the oven's SCL high pulses are only 2.2-3.4 us,
+ * so a pin-change ISR loses bits. A polling asm loop (<= 9 cycles between
+ * samples) decodes START/STOP/bits; all bookkeeping and output happens
+ * right after SCL falls (>= 7.5 us of SCL low).
  *
  * Wiring: D2-D6 rows (inputs, never driven); D8-D11 columns, open-drain
  * (PORT=0, DDR=1 = LOW, DDR=0 = hi-Z). GND common. D0/D1 USB only.
  *
- * Serial 115200 8N1, one command per line:
+ * Serial 1,000,000 baud 8N1 (v3.3; was 115200), one command per line:
  *   "R C"       arm key row R (1-5 = D2-D6), column C (1-4 = D8-D11).
  *               Same key again = refresh hold timer. Auto-release after
  *               3 s without refresh.
@@ -43,6 +50,13 @@
  *   "W L T"     set LEAD and TAIL in ticks (1 tick = 62.5 ns); re-learns
  *   "C R C"     diagnostic: hold R/C as a mirror ~2.5 s, record row edges
  *               ("C 0 0" = passive: drive nothing, record a real press)
+ *   I2C sniffer (A0 = SCL, A1 = SDA), always running while no key is held:
+ *     LED lines (always): "LED <1/1> <2/2> <2/3> <2/1> <b3b4>" on every change of
+ *               the four mode LEDs (0x38 frame 70 00 26 b3 b4; blink ~1 Hz).
+ *               "?" also re-sends the current LED line.
+ *     "I1" / "I0" raw transaction lines for 0x38-0x3B on / off (default off),
+ *     "IA" raw lines for all addresses: "I 70a 00a 26a P" (wire bytes,
+ *               a/n = ACK/NACK, P = STOP, - = repeated START).
  *   "MF" / "MP" force FOLLOW / PREDICT mode for the next arm ("MA" = auto)
  * Replies: "BOOT ...", "A R C", "A 0 0", "A 0 0 TIMEOUT", "E ...",
  *   "L ..." (learn result), "S ..." / "T ..." / "D ..." (status)
@@ -72,6 +86,7 @@ static volatile uint8_t rxb[32], rxw, rxr;
 ISR(USART_RX_vect) {
   uint8_t c = UDR0, n = (uint8_t)((rxw + 1) & 31);
   if (n != rxr) { rxb[rxw] = c; rxw = n; }
+  GPIOR0 |= 2;                         // tell the sniffer a command is coming
   isrT = TCNT1;
 }
 
@@ -261,7 +276,7 @@ static void followOnce(void) {
 // "C R C": column C follows row R (pulled while R is LOW) for ~2.5 s or
 // CAP_N edges, every row edge timestamped (ticks). Then printed as
 //   <dt_ticks> <D2..D6> <D8..D11>  followed by "CE <n>"
-#define CAP_N 220
+#define CAP_N 150
 static uint32_t capT[CAP_N]; static uint8_t capR[CAP_N], capC[CAP_N];
 static uint16_t capOvf = 610;           // ~2.5 s
 static void capture(uint8_t row, uint8_t col) {
@@ -334,6 +349,158 @@ done:
   txs("CE "); txu(n); txs(" trig "); txu(why); nl();
 }
 
+
+// ---- I2C sniffer (A0 = SCL = PC0, A1 = SDA = PC1), passive ---------------
+// Runs whenever no key is armed. Tight polling (no pin-change ISR): START =
+// SDA falls while SCL high, STOP = SDA rises while SCL high, data bit =
+// SDA at SCL rising edge, 9th bit = ACK (LOW = ack). Nothing is processed
+// at STOP (the bus is ~100 % busy): finished transactions are queued and
+// printed one character per poll iteration, as
+//   I <wire-byte><a|n> ... <P|->        (P = ended by STOP, - = by rep. START)
+// Filter: wire address 0x70-0x77 (7-bit 0x38-0x3B, W and R); "IA" = all.
+#define TXN_N 8
+#define TXN_LEN 20
+struct Txn { uint8_t n, stop, d; uint8_t b[TXN_LEN], a[TXN_LEN]; };
+static Txn txq[TXN_N];
+static uint8_t txW, txR;
+static uint16_t sDrop, sTxn;
+static uint8_t sniffOn = 1, sniffAll = 0, rawOn = 0;
+static const char HEXD[] = "0123456789ABCDEF";
+
+// ---- LED state from the 0x38 frame "70 00 26 <b3> <b4>" -------------------
+// Found 2026-12-17: the four mode LEDs are bits of b3/b4 (one lit at a time,
+// blinking ~1 Hz, so the state toggles with the blink):
+//   key 1/1 = b4.0   key 2/2 = b4.1   key 2/3 = b3.1   key 2/1 = b3.0
+// Reported on every change (3 identical frames in a row) as
+//   LED <1/1> <2/2> <2/3> <2/1> <b3b4 hex>
+static uint8_t ledB3 = 0xFF, ledB4 = 0xFF, candB3, candB4, candN, ledPend;
+static void ledDecode(const uint8_t *b, uint8_t n) {   // (not Txn*: .ino prototypes)
+  if (n < 5 || b[0] != 0x70 || b[1] != 0x00 || b[2] != 0x26) return;
+  uint8_t b3 = b[3], b4 = b[4];
+  if (b3 == candB3 && b4 == candB4) { if (candN < 255) candN++; }
+  else { candB3 = b3; candB4 = b4; candN = 1; }
+  if (candN == 3 && (b3 != ledB3 || b4 != ledB4)) { ledB3 = b3; ledB4 = b4; ledPend = 1; }
+}
+static char ledChar(uint8_t i) {           // "LED a b c d hhhh\r\n", i = 0..17
+  static const char P[] = "LED ";
+  if (i < 4) return P[i];
+  if (i < 12) {
+    if (i & 1) return ' ';
+    uint8_t k = (uint8_t)((i - 4) >> 1);   // 0..3 = keys 1/1, 2/2, 2/3, 2/1
+    uint8_t on = k == 0 ? (ledB4 & 1) : k == 1 ? (ledB4 & 2) : k == 2 ? (ledB3 & 2) : (ledB3 & 1);
+    return on ? '1' : '0';
+  }
+  if (i == 12) return HEXD[ledB3 >> 4];
+  if (i == 13) return HEXD[ledB3 & 15];
+  if (i == 14) return HEXD[ledB4 >> 4];
+  if (i == 15) return HEXD[ledB4 & 15];
+  return i == 16 ? '\r' : '\n';
+}
+
+
+// wait for a change of PINC&3 (<= 9 cycles between samples). Returns the
+// new state, or 0xFF if a command byte arrived (GPIOR0.1, set by the RX ISR)
+// or Timer1 overflowed (TOV1 polled; its ISR is off while sniffing).
+static inline __attribute__((always_inline)) uint8_t waitC(uint8_t prev) {
+  uint8_t t;
+  asm volatile(
+    "1: in %[t], %[pinc] \n\t andi %[t], 3 \n\t cp %[t], %[pr] \n\t brne 2f \n\t"
+    "   in %[t], %[pinc] \n\t andi %[t], 3 \n\t cp %[t], %[pr] \n\t brne 2f \n\t"
+    "   in %[t], %[pinc] \n\t andi %[t], 3 \n\t cp %[t], %[pr] \n\t brne 2f \n\t"
+    "   sbic %[gp], 1 \n\t rjmp 3f \n\t sbis %[tifr], %[tov] \n\t rjmp 1b \n\t"
+    "3: ldi %[t], 0xFF \n\t"
+    "2: \n\t"
+    : [t] "=&d"(t)
+    : [pr] "r"(prev), [pinc] "I"(_SFR_IO_ADDR(PINC)), [gp] "I"(_SFR_IO_ADDR(GPIOR0)),
+      [tifr] "I"(_SFR_IO_ADDR(TIFR1)), [tov] "I"(TOV1));
+  return t;
+}
+
+// output state machine: one character per call when the UART is free
+static uint8_t oSt, oI, oS;
+// one step per call, only at safe moments (SCL just fell, or bus idle):
+// decode the oldest queued transaction, then print it (raw mode) and/or
+// a pending LED line, one character at a time.
+static void outChar(void) {
+  if (oSt == 0) {
+    if (txR != txW) {
+      Txn *o = &txq[txR];
+      if (!o->d) { o->d = 1; ledDecode(o->b, o->n); return; }
+      if (!rawOn) { txR = (uint8_t)((txR + 1) & (TXN_N - 1)); return; }
+    }
+    if (!(UCSR0A & _BV(UDRE0))) return;
+    if (ledPend) { ledPend = 0; UDR0 = 'L'; oSt = 20; oI = 1; return; }
+    if (txR == txW) return;
+    UDR0 = 'I'; oSt = 1; oI = 0; oS = 0; return;
+  }
+  if (!(UCSR0A & _BV(UDRE0))) return;
+  if (oSt == 20) {                          // LED line
+    UDR0 = ledChar(oI);
+    if (++oI == 18) oSt = 0;
+    return;
+  }
+  Txn *o = &txq[txR];
+  char c;
+  if (oSt == 1) {
+    if (oI < o->n) {
+      if (oS == 0) c = ' ';
+      else if (oS == 1) c = HEXD[o->b[oI] >> 4];
+      else if (oS == 2) c = HEXD[o->b[oI] & 15];
+      else c = o->a[oI] ? 'n' : 'a';
+      if (++oS == 4) { oS = 0; oI++; }
+    } else { c = ' '; oSt = 2; }
+  } else if (oSt == 2) { c = o->stop ? 'P' : '-'; oSt = 3; }
+  else if (oSt == 3) { c = '\r'; oSt = 4; }
+  else { c = '\n'; oSt = 0; txR = (uint8_t)((txR + 1) & (TXN_N - 1)); }
+  UDR0 = c;
+}
+
+static void sniff(void) {
+  TIMSK1 &= (uint8_t)~_BV(TOIE1);         // no Timer1 ISR while sniffing
+  TIFR1 = _BV(TOV1);
+  GPIOR0 &= (uint8_t)~2;
+  uint8_t prev = PINC & 3, bitc = 0, cur = 0, ack = 0, active = 0, keep = 0;
+  Txn *t = &txq[txW]; t->n = 0;
+  for (;;) {
+    uint8_t p = waitC(prev);
+    if (p == 0xFF) {                         // housekeeping (not an edge)
+      if (TIFR1 & _BV(TOV1)) { TIFR1 = _BV(TOV1); wdt_reset(); if (!active) { outChar(); outChar(); } }
+      if (GPIOR0 & 2) { if (!oSt) break; outChar(); }
+      continue;
+    }
+    if ((p ^ prev) & 1) {                    // SCL edge
+      if (p & 1) {                           // rising: sample SDA
+        if (active) {
+          if (bitc < 8) cur = (uint8_t)((cur << 1) | (p >> 1));
+          else ack = (uint8_t)(p >> 1);
+          bitc++;
+        }
+      } else {                               // falling: the safe window
+        if (bitc == 9) {
+          if (t->n == 0) keep = sniffAll || ((cur & 0xF8) == 0x70);
+          if (keep && t->n < TXN_LEN) { t->b[t->n] = cur; t->a[t->n] = ack; t->n++; }
+          bitc = 0;
+        }
+        outChar();
+      }
+    } else if (p & 1) {                      // SDA edge while SCL high
+      if (active && keep && t->n) {          // close the running transaction
+        t->stop = (p & 2) ? 1 : 0; t->d = 0;
+        uint8_t nx = (uint8_t)((txW + 1) & (TXN_N - 1));
+        if (nx == txR) sDrop++; else { txW = nx; sTxn++; }
+        t = &txq[txW];
+      }
+      t->n = 0;
+      if (p & 2) active = 0;                 // STOP
+      else { active = 1; bitc = 0; keep = 1; }   // (repeated) START
+    }
+    prev = p;
+  }
+  while (oSt) outChar();                     // finish the line in progress (state 0 = done)
+  TIFR1 = _BV(TOV1);
+  TIMSK1 |= _BV(TOIE1);
+}
+
 // ---- command parser ----------------------------------------------------
 static char line[16]; static uint8_t ln;
 
@@ -355,7 +522,16 @@ static void status(void) {
 
 static void handle(void) {
   line[ln] = 0;
-  if (line[0] == '?') { status(); return; }
+  if (line[0] == '?') { status(); ledPend = 1;
+    txs("I raw "); txu(rawOn); txs(" all "); txu(sniffAll);
+    txs(" txn "); txu(sTxn); txs(" drop "); txu(sDrop); nl(); return; }
+  if (line[0] == 'I' || line[0] == 'i') {        // I0 / I1 sniffer off/on, IA all addresses
+    char c = line[1] | 0x20;
+    if (c == '0') { rawOn = 0; sniffAll = 0; }
+    else if (c == '1') { rawOn = 1; sniffAll = 0; }
+    else if (c == 'a') { rawOn = 1; sniffAll = 1; }
+    txs("A I"); tx(c); nl(); return;
+  }
   if (line[0] == 'M' || line[0] == 'm') {
     char c = line[1] | 0x20;
     forceMode = c == 'f' ? M_FOLLOW : c == 'p' ? M_PREDICT : M_AUTO;
@@ -394,8 +570,8 @@ int main(void) {
   MCUSR = 0; wdt_disable();
   DDRD &= (uint8_t)~ROW_MASK; PORTD &= (uint8_t)~ROW_MASK;
   DDRB &= (uint8_t)~COL_MASK; PORTB &= (uint8_t)~COL_MASK;   // must stay 0
-  // UART 115200 (U2X, UBRR 16), RX interrupt
-  UCSR0A = _BV(U2X0); UBRR0 = 16;
+  // UART 1 Mbaud (U2X, UBRR 1), RX interrupt
+  UCSR0A = _BV(U2X0); UBRR0 = 1;         // 1,000,000 baud (exact)
   UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);
   UCSR0B = _BV(RXEN0) | _BV(TXEN0) | _BV(RXCIE0);
   // Timer0/2 untouched (off, no ISR). Timer1 free-running 16 MHz, OVF ISR.
@@ -404,13 +580,13 @@ int main(void) {
   TCCR1B = _BV(CS10);
   ADCSRA = 0;
   sei();
-  txs("BOOT oven-key v3.2"); nl();
+  txs("BOOT oven-key v3.4"); nl();
   wdt_enable(WDTO_1S);
 
   for (;;) {
     wdt_reset();
     pollUart();
-    if (!armRow) continue;
+    if (!armRow) { if (sniffOn) sniff(); continue; }
     if ((uint16_t)(ovfNow() - armSince) > HOLD_OVF) { release(); txs("A 0 0 TIMEOUT"); nl(); continue; }
     if (mode == M_FOLLOW) { followOnce(); continue; }
     if (!learned) {
