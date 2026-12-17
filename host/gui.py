@@ -11,9 +11,11 @@ file) and:
     GET  /state         the same JSON once
     GET  /keys          key names (keys.json next to this file, if present)
     POST /press         {"row":2,"col":2}  -> one ~150 ms tap
-    GET  /program       saved firing curve (program.json next to this file)
-    POST /program       save [{"ramp":"01:30","hold":"00:20","temp":600}, ...]
-    POST /program/start run the saved curve;  POST /program/stop  abort (Stop)
+    GET  /programs      named firing curves (programs.json next to this file):
+                        [{"name":"585 Gold","segments":[{"ramp":"01:30","hold":"00:20","temp":600}, ...]}, ...]
+    POST /programs      save one: {"name":..., "segments":[...], "old_name": optional (rename)}
+    POST /programs/delete  {"name":...}
+    POST /program/start {"name":...} run that curve;  POST /program/stop  abort (Stop)
 
 Only binds to 127.0.0.1 by default: the page presses real keys on the oven.
 """
@@ -29,7 +31,8 @@ from firing import FiringError, FiringRun, Segment
 from oven import LED_KEYS, Oven, OvenError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROGRAM = os.path.join(HERE, "program.json")
+PROGRAMS = os.path.join(HERE, "programs.json")
+OLD_PROGRAM = os.path.join(HERE, "program.json")     # single curve, before named curves
 
 
 class Hub:
@@ -99,6 +102,7 @@ class Hub:
             return None
         now = time.time()
         return {
+            "name": getattr(r, "name", None),
             "state": r.state, "active": r.active, "seg": r.seg, "total": len(r.segments),
             "phase": r.phase, "message": r.message,
             "elapsed": int(now - r.started_at) if r.started_at else 0,
@@ -106,21 +110,25 @@ class Hub:
             "segments": [x.to_dict() for x in r.segments],
         }
 
-    def start_program(self):
+    def start_program(self, name):
         if self.oven is None:
             raise OvenError("nicht verbunden")
         if self.run and self.run.active:
             raise OvenError("Brennkurve läuft bereits")
-        segs = [Segment(d["ramp"], d["hold"], d["temp"]) for d in load_program()]
+        cur = next((c for c in load_programs() if c["name"] == name), None)
+        if cur is None:
+            raise OvenError(f"Brennkurve {name!r} nicht gefunden")
+        segs = [Segment(d["ramp"], d["hold"], d["temp"]) for d in cur["segments"]]
         if not segs:
-            raise OvenError("keine Segmente gespeichert")
+            raise OvenError(f"{name}: keine Segmente")
         def changed(r):
             if r.history and (not self.log or self.log[-1]["text"] != r.history[-1][1]):
                 self.note(r.history[-1][1])
             self.broadcast()
         self.run = FiringRun(self.oven, segs, on_change=changed)
+        self.run.name = name
         self.run.start()
-        self.note(f"Brennkurve gestartet ({len(segs)} Segmente)")
+        self.note(f"Brennkurve „{name}“ gestartet ({len(segs)} Segmente)")
 
     def stop_program(self):
         if self.run and self.run.active:
@@ -152,18 +160,48 @@ class Hub:
         self.broadcast()
 
 
-def load_program():
-    if not os.path.exists(PROGRAM):
-        return []
-    with open(PROGRAM, encoding="utf-8") as f:
-        return json.load(f)
+def load_programs():
+    if os.path.exists(PROGRAMS):
+        with open(PROGRAMS, encoding="utf-8") as f:
+            return json.load(f)
+    if os.path.exists(OLD_PROGRAM):                  # migrate the single old curve
+        with open(OLD_PROGRAM, encoding="utf-8") as f:
+            return [{"name": "Kurve 1", "segments": json.load(f)}]
+    return []
 
 
-def save_program(data):
-    segs = [Segment(d["ramp"], d["hold"], d["temp"]).to_dict() for d in data]   # validates
-    with open(PROGRAM, "w", encoding="utf-8") as f:
-        json.dump(segs, f, indent=2)
-    return segs
+def _write_programs(progs):
+    tmp = PROGRAMS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(progs, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, PROGRAMS)
+
+
+def save_program(req):
+    name = str(req.get("name", "")).strip()
+    if not name or len(name) > 60:
+        raise ValueError("Name fehlt (max. 60 Zeichen)")
+    segs = [Segment(d["ramp"], d["hold"], d["temp"]).to_dict() for d in req.get("segments", [])]  # validates
+    old = str(req.get("old_name") or name).strip()
+    progs = load_programs()
+    if name != old and any(c["name"] == name for c in progs):
+        raise ValueError(f"Name „{name}“ gibt es schon")
+    for c in progs:
+        if c["name"] == old:
+            c["name"], c["segments"] = name, segs
+            break
+    else:
+        if any(c["name"] == name for c in progs):
+            raise ValueError(f"Name „{name}“ gibt es schon")
+        progs.append({"name": name, "segments": segs})
+    _write_programs(progs)
+    return progs
+
+
+def delete_program(name):
+    progs = [c for c in load_programs() if c["name"] != name]
+    _write_programs(progs)
+    return progs
 
 
 def make_handler(hub):
@@ -186,8 +224,8 @@ def make_handler(hub):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             if self.path == "/state":
                 return self._send(200, json.dumps(hub.state()))
-            if self.path == "/program":
-                return self._send(200, json.dumps(load_program()))
+            if self.path == "/programs":
+                return self._send(200, json.dumps(load_programs(), ensure_ascii=False))
             if self.path == "/keys":
                 p = os.path.join(HERE, "keys.json")
                 body = open(p, encoding="utf-8").read() if os.path.exists(p) else "{}"
@@ -224,13 +262,22 @@ def make_handler(hub):
                 if self.path == "/press":
                     hub.press(int(req["row"]), int(req["col"]))
                     return self._send(200, json.dumps({"ok": True}))
-                if self.path == "/program":
-                    segs = save_program(req)
-                    hub.note(f"Brennkurve gespeichert ({len(segs)} Segmente)")
+                if self.path == "/programs":
+                    if hub.run and hub.run.active and getattr(hub.run, "name", None) in (req.get("name"), req.get("old_name")):
+                        raise ValueError("diese Brennkurve läuft gerade")
+                    progs = save_program(req)
+                    hub.note(f"Brennkurve „{req['name'].strip()}“ gespeichert")
                     hub.broadcast()
-                    return self._send(200, json.dumps({"ok": True, "program": segs}))
+                    return self._send(200, json.dumps({"ok": True, "programs": progs}, ensure_ascii=False))
+                if self.path == "/programs/delete":
+                    if hub.run and hub.run.active and getattr(hub.run, "name", None) == req.get("name"):
+                        raise ValueError("diese Brennkurve läuft gerade")
+                    progs = delete_program(str(req.get("name", "")))
+                    hub.note(f"Brennkurve „{req.get('name')}“ gelöscht")
+                    hub.broadcast()
+                    return self._send(200, json.dumps({"ok": True, "programs": progs}, ensure_ascii=False))
                 if self.path == "/program/start":
-                    hub.start_program()
+                    hub.start_program(str(req.get("name", "")))
                     return self._send(200, json.dumps({"ok": True}))
                 if self.path == "/program/stop":
                     hub.stop_program()

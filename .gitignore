@@ -1,2 +1,4 @@
 __pycache__/
 host/program.json
+host/programs.json
+host/programs.json.tmp

@@ -71,7 +71,9 @@ Key names are optional: put `host/keys.json` next to it, e.g.
 `{"2/2": "Umluft", "2/3": "Grill"}`; unnamed keys show as `R/C`.
 
 Endpoints: `GET /events` (Server-Sent Events, JSON state), `GET /state`,
-`GET /keys`, `POST /press` with `{"row": 2, "col": 3}`.
+`GET /keys`, `POST /press` with `{"row": 2, "col": 3}`, `GET /programs`,
+`POST /programs` (`{"name", "segments", "old_name"}`), `POST /programs/delete`,
+`POST /program/start` (`{"name"}`), `POST /program/stop`.
 
 ## Firing curve (Brennkurve)
 
@@ -85,9 +87,12 @@ t1     -> temp -> Enter     target temperature (deg C)
 Start  -> wait until the oven is idle again -> next segment
 ```
 
-- In the GUI: section "Brennkurve" (segments table, Speichern, Brennkurve
-  starten, Abbrechen = presses Stop). The curve is saved to
-  `host/program.json`. Keypad buttons are locked while a curve runs.
+- In the GUI: section "Brennkurve". Several named curves (e.g. "585 Gold"):
+  pick one in the list, edit name and segments, Speichern, Neu, Löschen;
+  Brennkurve starten runs the selected curve, Abbrechen presses Stop. Curves
+  are saved to `host/programs.json` (not in git: your own data; an old
+  single-curve `program.json` is taken over as "Kurve 1"). Keypad buttons and
+  the curve editor are locked while a curve runs.
 - From the command line: `python host/firing.py curve.json`
   (`--dry` prints the key sequence only); Ctrl-C aborts and presses Stop.
 - Times accept `01:30`, `0130` or plain minutes (`90`).
