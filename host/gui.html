@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ofen-Steuerung</title>
+<style>
+  :root {
+    --bg: #f4f2ee; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a66;
+    --line: #dedbd4; --accent: #c2410c; --led-off: #d9d6cf; --led-on: #f59e0b;
+    --ok: #15803d; --bad: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151514; --panel: #1e1e1c; --ink: #ecebe7; --muted: #9b9a95;
+            --line: #33322f; --led-off: #3a3935; --accent: #fb923c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  h1 { font-size: 22px; margin: 0 0 18px; letter-spacing: -0.01em; }
+  h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
+       color: var(--muted); margin: 0 0 12px; }
+  .conn { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); }
+  .dot.ok { background: var(--ok); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+            padding: 18px; margin-bottom: 16px; }
+
+  /* LEDs */
+  .leds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .led { display: flex; flex-direction: column; align-items: center; gap: 8px;
+         padding: 12px 6px; border-radius: 10px; border: 1px solid transparent; }
+  .led.sel { border-color: var(--accent); }
+  .lamp { width: 34px; height: 34px; border-radius: 50%; background: var(--led-off);
+          transition: background .08s, box-shadow .08s; }
+  .lamp.on { background: var(--led-on); box-shadow: 0 0 18px 4px rgba(245,158,11,.55); }
+  .led .name { font-weight: 600; text-align: center; }
+  .led .sub { font-size: 12px; color: var(--muted); }
+  .summary { margin-top: 14px; font-size: 14px; color: var(--muted); }
+  .summary b { color: var(--ink); }
+
+  /* keypad */
+  .pad { display: grid; grid-template-columns: 56px repeat(4, 1fr); gap: 8px; align-items: center; }
+  .pad .hdr { font-size: 12px; color: var(--muted); text-align: center; }
+  .pad .rowlbl { font-size: 12px; color: var(--muted); }
+  button.key { appearance: none; border: 1px solid var(--line); background: var(--bg);
+               color: var(--ink); border-radius: 9px; padding: 12px 6px; min-height: 52px;
+               font: inherit; font-weight: 500; cursor: pointer; transition: transform .05s; }
+  button.key:hover:not(:disabled) { border-color: var(--muted); }
+  button.key:active:not(:disabled) { transform: scale(.97); }
+  button.key.ledkey { border-color: var(--accent); }
+  button.key.busy { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.key:disabled { opacity: .45; cursor: not-allowed; }
+  button.key small { display: block; font-size: 11px; color: var(--muted); font-weight: 400; }
+  button.key.busy small { color: #fff; }
+  .hint { font-size: 13px; color: var(--muted); margin: 12px 0 0; }
+
+  /* log */
+  ol.log { list-style: none; margin: 0; padding: 0; font: 13px/1.6 ui-monospace, Consolas, monospace;
+           max-height: 180px; overflow: auto; color: var(--muted); }
+  ol.log b { color: var(--ink); font-weight: 500; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Ofen-Steuerung</h1>
+    <div class="conn"><span class="dot" id="dot"></span><span id="conn">verbinde …</span></div>
+  </header>
+
+  <section>
+    <h2>Modus-LEDs</h2>
+    <div class="leds" id="leds"></div>
+    <div class="summary" id="summary">Keine Auswahl</div>
+  </section>
+
+  <section>
+    <h2>Tastenfeld</h2>
+    <div class="pad" id="pad"></div>
+    <p class="hint">Ein Klick ist ein kurzer Tastendruck (~150 ms) am Ofen. Orange umrandet: Tasten mit LED.
+      Bestätigt funktionieren 1/1, 2/2, 2/3, 2/1.</p>
+  </section>
+
+  <section>
+    <h2>Protokoll</h2>
+    <ol class="log" id="log"></ol>
+  </section>
+</main>
+
+<script>
+const LED_KEYS = ["1/1", "2/2", "2/3", "2/1"];
+let names = {};                    // "2/2": "Umluft" (from keys.json)
+let busy = false, connected = false;
+
+const nameOf = k => names[k] || `Taste ${k}`;
+
+function buildLeds() {
+  const box = document.getElementById("leds");
+  box.innerHTML = "";
+  for (const k of LED_KEYS) {
+    const d = document.createElement("div");
+    d.className = "led"; d.id = "led-" + k.replace("/", "-");
+    d.innerHTML = `<div class="lamp"></div><div class="name"></div><div class="sub">${k}</div>`;
+    d.querySelector(".name").textContent = nameOf(k);
+    box.appendChild(d);
+  }
+}
+
+function buildPad() {
+  const pad = document.getElementById("pad");
+  pad.innerHTML = '<div></div>' + [1,2,3,4].map(c => `<div class="hdr">Spalte ${c}<br>D${7+c}</div>`).join("");
+  for (let r = 1; r <= 5; r++) {
+    const lbl = document.createElement("div");
+    lbl.className = "rowlbl"; lbl.innerHTML = `Reihe ${r}<br>D${r+1}`;
+    pad.appendChild(lbl);
+    for (let c = 1; c <= 4; c++) {
+      const k = `${r}/${c}`;
+      const b = document.createElement("button");
+      b.className = "key" + (LED_KEYS.includes(k) ? " ledkey" : "");
+      b.dataset.row = r; b.dataset.col = c;
+      b.innerHTML = names[k] ? `<span></span><small>${k}</small>` : `<span></span>`;
+      b.querySelector("span").textContent = names[k] || k;
+      b.addEventListener("click", () => press(r, c, b));
+      pad.appendChild(b);
+    }
+  }
+  setEnabled();
+}
+
+function setEnabled() {
+  document.querySelectorAll("button.key").forEach(b => b.disabled = busy || !connected);
+}
+
+async function press(row, col, btn) {
+  if (busy) return;
+  busy = true; btn.classList.add("busy"); setEnabled();
+  try {
+    const r = await fetch("/press", { method: "POST", headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify({ row, col }) });
+    const j = await r.json();
+    if (!j.ok) alert("Fehler: " + j.error);
+  } catch (e) {
+    alert("Server nicht erreichbar: " + e);
+  } finally {
+    busy = false; btn.classList.remove("busy"); setEnabled();
+  }
+}
+
+function render(s) {
+  connected = s.connected;
+  document.getElementById("dot").className = "dot" + (s.connected ? " ok" : "");
+  document.getElementById("conn").textContent = s.connected ? `verbunden (${s.port})` : (s.error || "nicht verbunden");
+  for (const k of LED_KEYS) {
+    const d = document.getElementById("led-" + k.replace("/", "-"));
+    d.querySelector(".lamp").classList.toggle("on", !!s.leds[k]);
+    d.classList.toggle("sel", s.selected === k);
+  }
+  document.getElementById("summary").innerHTML = s.selected
+    ? `Ausgewählt: <b></b> (blinkt)` : "Keine Auswahl";
+  if (s.selected) document.querySelector("#summary b").textContent = `${nameOf(s.selected)} · ${s.selected}`;
+  const log = document.getElementById("log");
+  log.innerHTML = "";
+  for (const e of [...s.log].reverse()) {
+    const li = document.createElement("li");
+    li.innerHTML = `${e.t} <b></b>`; li.querySelector("b").textContent = e.text;
+    log.appendChild(li);
+  }
+  setEnabled();
+}
+
+function connect() {
+  const es = new EventSource("/events");
+  es.onmessage = ev => render(JSON.parse(ev.data));
+  es.onerror = () => {
+    connected = false; setEnabled();
+    document.getElementById("dot").className = "dot";
+    document.getElementById("conn").textContent = "Server nicht erreichbar …";
+  };
+}
+
+fetch("/keys").then(r => r.json()).catch(() => ({})).then(k => {
+  names = k || {};
+  buildLeds(); buildPad(); connect();
+});
+</script>
+</body>
+</html>

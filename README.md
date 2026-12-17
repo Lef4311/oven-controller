@@ -54,6 +54,25 @@ with Oven() as oven:
 Opening the port resets the Uno (~1.6 s until `BOOT`), so open it once and
 keep the `Oven` object. `close()` always releases the key.
 
+## Browser GUI (`host/gui.py`)
+
+```
+python host/gui.py               # then open http://127.0.0.1:8080
+python host/gui.py --port COM4 --http 8080
+```
+
+A local web server (standard library + pyserial) with one page
+(`host/gui.html`): the four mode LEDs live (blinking, the selected one
+outlined), a 5 x 4 keypad where one click is one tap, and an event log. It
+reconnects to the Arduino by itself. It binds to 127.0.0.1 only, because
+the page presses real keys on the oven.
+
+Key names are optional: put `host/keys.json` next to it, e.g.
+`{"2/2": "Umluft", "2/3": "Grill"}`; unnamed keys show as `R/C`.
+
+Endpoints: `GET /events` (Server-Sent Events, JSON state), `GET /state`,
+`GET /keys`, `POST /press` with `{"row": 2, "col": 3}`.
+
 ## Serial protocol
 
 **1,000,000 baud** 8N1 (since v3.3; earlier firmware used 115200).
